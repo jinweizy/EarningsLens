@@ -7,24 +7,24 @@ streamlit==1.57.0
 
 # Deep-learning stack (torch wheels are platform-specific; pinning the version
 # keeps the API surface stable across machines).
-torch==2.11.0
-transformers==5.8.0
+torch==2.12.0
+transformers==5.8.1
 tokenizers==0.22.2
 safetensors==0.7.0
-sentence-transformers==5.4.1
+sentence-transformers==5.5.0
 
 # Numerical / scientific
-numpy==2.4.4
-scipy==1.17.1
-scikit-learn==1.8.0
+numpy==2.1.3
+scipy==1.14.1
+scikit-learn==1.5.2
 
 # App utilities
 pydantic==2.13.4
-plotly>=5.24.0
+plotly==6.7.0
 python-dotenv==1.2.2
 RapidFuzz==3.14.5
-requests==2.33.1
-reportlab==4.5.0
+requests==2.32.3
+reportlab==4.5.1
 
 # Testing
 pytest==9.0.3
