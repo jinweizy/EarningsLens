@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -12,9 +13,11 @@ from reportlab.lib.pagesizes import letter
 from reportlab.lib.utils import simpleSplit
 from reportlab.pdfgen import canvas
 
-from earningslens import config
+from earningslens import config, llm_router
+from earningslens.credibility import score_credibility
 from earningslens.evasion import analyze_evasion
-from earningslens.hedging import analyze_hedging
+from earningslens.guidance import detect_guidance
+from earningslens.hedging import analyze_hedging, compute_density
 from earningslens.local_llm import warmup_local_llm
 from earningslens.parser import parse_transcript
 from earningslens.risk_vocab import analyze_risk_vocab
@@ -23,6 +26,7 @@ from earningslens.synthesizer import synthesize
 from earningslens.transcript_fetcher import (
     TranscriptFetchError,
     fetch_latest_two_transcripts,
+    fetch_single_transcript,
     fetch_transcript_pair,
     list_recent_quarters,
     search_companies,
@@ -32,6 +36,8 @@ from earningslens.topics import analyze_topics, release_topic_models, warmup_top
 LOGGER = logging.getLogger(__name__)
 if not logging.getLogger().handlers:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
+
+_DEFAULT_AV_KEY = config.ALPHA_VANTAGE_API_KEY or ""
 
 SAMPLES = {
     "Goldman Sachs Q4 2025→Q1 2026 (Real)": {
@@ -105,6 +111,119 @@ def _fetch_latest_two_transcripts_cached(symbol: str, company_name: str):
 @st.cache_data(show_spinner=False)
 def _parse_transcript_cached(text: str, company: str, quarter: str, ticker: str | None = None):
     return parse_transcript(text, company=company, quarter=quarter, ticker=ticker)
+
+
+@st.cache_data(show_spinner=False)
+def _compute_trend_data_cached(symbol: str, company_name: str, quarter_codes: tuple) -> list[dict]:
+    from earningslens.sentiment import warmup_sentiment_model as _warmup, release_sentiment_model as _release
+    from earningslens.parser import parse_transcript as _parse
+
+    _warmup()
+    results: list[dict] = []
+    try:
+        for code in quarter_codes:
+            try:
+                rt = fetch_single_transcript(symbol, company_name, code)
+                t = _parse(rt.transcript_text, company=company_name, quarter=rt.quarter_label)
+                sentiment = analyze_sentiment(t)
+                density = compute_density(t)
+                results.append({
+                    "quarter": rt.quarter_label,
+                    "code": code,
+                    "sentiment_prepared": round(sentiment.prepared_score, 4),
+                    "sentiment_qa": round(sentiment.qa_score, 4),
+                    "sentiment_gap": round(sentiment.gap, 4),
+                    "hedging_density": round(density, 2),
+                })
+            except Exception as exc:
+                LOGGER.warning("Trend fetch/parse failed for %s %s: %s", symbol, code, exc)
+    finally:
+        _release()
+
+    results.sort(key=lambda x: x["code"])
+    return results
+
+
+def _init_session_state() -> None:
+    if "alpha_vantage_api_key" not in st.session_state:
+        st.session_state["alpha_vantage_api_key"] = _DEFAULT_AV_KEY
+
+
+def _init_llm_session_state() -> None:
+    import os
+    if "llm_provider" not in st.session_state:
+        use_or = os.getenv("USE_OPENROUTER", "").strip().lower() in {"1", "true", "yes"}
+        st.session_state["llm_provider"] = llm_router.PROVIDER_OPENROUTER if use_or else llm_router.PROVIDER_LOCAL
+    for provider, models in llm_router.PROVIDER_MODELS.items():
+        mk = f"llm_model_{provider}"
+        ak = f"llm_api_key_{provider}"
+        if mk not in st.session_state:
+            import os
+            default = models[0]
+            if provider == llm_router.PROVIDER_OPENROUTER:
+                default = os.getenv("OPENROUTER_MODEL", default)
+            st.session_state[mk] = default
+        if ak not in st.session_state:
+            import os
+            default_key = os.getenv("OPENROUTER_API_KEY", "") if provider == llm_router.PROVIDER_OPENROUTER else ""
+            st.session_state[ak] = default_key
+
+
+def _render_sidebar_llm_settings() -> None:
+    st.sidebar.subheader("LLM Settings")
+    st.sidebar.selectbox("Provider", llm_router.ALL_PROVIDERS, key="llm_provider")
+    provider = st.session_state["llm_provider"]
+    if provider == llm_router.PROVIDER_LOCAL:
+        st.sidebar.caption("Runs on-device. No API key needed.")
+        return
+    models = llm_router.PROVIDER_MODELS[provider]
+    mk = f"llm_model_{provider}"
+    ak = f"llm_api_key_{provider}"
+    if st.session_state.get(mk) not in models:
+        st.session_state[mk] = models[0]
+    st.sidebar.selectbox("Model", models, key=mk)
+    st.sidebar.text_input("API Key", type="password", key=ak, placeholder="Paste your API key here")
+    if not st.session_state.get(ak):
+        st.sidebar.warning("Enter an API key to use this provider.")
+    else:
+        st.sidebar.caption(f"{provider} · {st.session_state[mk]}")
+
+
+def _configure_llm_router() -> None:
+    import os
+    provider = st.session_state.get("llm_provider", llm_router.PROVIDER_LOCAL)
+    if provider == llm_router.PROVIDER_LOCAL:
+        llm_router.configure(provider)
+        return
+    ak = f"llm_api_key_{provider}"
+    mk = f"llm_model_{provider}"
+    api_key = st.session_state.get(ak, "")
+    if provider == llm_router.PROVIDER_OPENROUTER:
+        api_key = api_key or os.getenv("OPENROUTER_API_KEY", "")
+    model = st.session_state.get(mk, "")
+    llm_router.configure(provider, api_key, model)
+
+
+def _render_sidebar_data_settings() -> None:
+    st.sidebar.subheader("Data Settings")
+    st.sidebar.text_input(
+        "Alpha Vantage API Key",
+        type="password",
+        key="alpha_vantage_api_key",
+        placeholder="Leave blank to use .env default",
+    )
+    current = st.session_state.get("alpha_vantage_api_key", "").strip()
+    if not current:
+        st.sidebar.warning("No Alpha Vantage key — search mode disabled.")
+    elif current == _DEFAULT_AV_KEY:
+        st.sidebar.caption("Using .env key (session default).")
+    else:
+        st.sidebar.caption("Using custom key for this session.")
+
+
+def _apply_session_config() -> None:
+    key = st.session_state.get("alpha_vantage_api_key", "").strip()
+    config.ALPHA_VANTAGE_API_KEY = key or None
 
 
 def _render_sidebar_options() -> None:
@@ -249,7 +368,74 @@ def _build_pdf(brief) -> bytes:
     return buffer.getvalue()
 
 
+def _render_trend_analysis(company: str, symbol: str, quarter_options: list) -> None:
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    available_codes = [opt.code for opt in quarter_options[:6]]
+    if not available_codes:
+        st.caption("No quarter history available. Run a search-mode analysis first.")
+        return
+
+    n = len(available_codes)
+    st.warning(
+        f"Loading trend data makes **{n} additional Alpha Vantage API calls** "
+        f"(free tier limit: 25/day, already used ~2 for the analysis above). "
+        "Only click if you have remaining quota today."
+    )
+    if st.button(f"Load trend data ({n} API calls)", key="load_trend_btn"):
+        st.session_state["trend_quarter_codes"] = tuple(available_codes)
+
+    quarter_codes = st.session_state.get("trend_quarter_codes")
+    if not quarter_codes:
+        return
+
+    with st.spinner(f"Analyzing {len(quarter_codes)} quarters…"):
+        trend_data = _compute_trend_data_cached(symbol, company, quarter_codes)
+
+    if not trend_data:
+        st.warning("No trend data could be loaded. Check your Alpha Vantage key and daily quota.")
+        return
+
+    quarters = [d["quarter"] for d in trend_data]
+    sentiment_gaps = [d["sentiment_gap"] for d in trend_data]
+    hedging_densities = [d["hedging_density"] for d in trend_data]
+    gap_colors = ["#c8553d" if g < -0.05 else "#2ecc71" if g > 0.05 else "#6c757d" for g in sentiment_gaps]
+
+    fig = make_subplots(
+        rows=2, cols=1,
+        subplot_titles=("Sentiment Gap (Q&A − Prepared)", "Hedging Density (per 1000 words)"),
+        vertical_spacing=0.18,
+    )
+    fig.add_trace(
+        go.Bar(x=quarters, y=sentiment_gaps, marker_color=gap_colors, name="Sentiment Gap"),
+        row=1, col=1,
+    )
+    fig.add_hline(y=0, line_dash="dash", line_color="#adb5bd", row=1, col=1)
+    fig.add_trace(
+        go.Bar(x=quarters, y=hedging_densities, marker_color="#4a90d9", name="Hedging Density"),
+        row=2, col=1,
+    )
+    fig.update_layout(height=520, showlegend=False, margin=dict(t=60, b=40))
+    st.plotly_chart(fig, use_container_width=True)
+
+    st.dataframe(
+        [
+            {
+                "Quarter": d["quarter"],
+                "Sentiment Gap": f"{d['sentiment_gap']:+.3f}",
+                "Prepared": f"{d['sentiment_prepared']:+.3f}",
+                "Q&A": f"{d['sentiment_qa']:+.3f}",
+                "Hedging /1000w": f"{d['hedging_density']:.1f}",
+            }
+            for d in trend_data
+        ],
+        use_container_width=True,
+    )
+
+
 def _run_analysis(input_payload: dict):
+    _configure_llm_router()
     progress = st.progress(0, text="Parsing transcripts")
     if input_payload.get("mode") == "search":
         if input_payload.get("current_quarter_code") and input_payload.get("prior_quarter_code"):
@@ -362,7 +548,8 @@ def _run_analysis(input_payload: dict):
             progress.progress(min(80, 65 + int(fraction * 15)), text=label)
 
         def run_evasion_low_memory():
-            warmup_local_llm()
+            if llm_router.is_local():
+                warmup_local_llm()
             return analyze_evasion(current, evasion_progress_low_memory)
 
         run_one("evasions", "Running Q&A evasion analysis", 65, run_evasion_low_memory)
@@ -370,7 +557,8 @@ def _run_analysis(input_payload: dict):
         progress.progress(15, text="Loading local models")
         warmup_sentiment_model()
         warmup_topic_models()
-        warmup_local_llm()
+        if llm_router.is_local():
+            warmup_local_llm()
 
         progress.progress(20, text="Running sentiment / hedging / topics / risk vocab / evasion in parallel")
 
@@ -483,6 +671,17 @@ def _run_analysis(input_payload: dict):
         analysis_notes=analysis_notes,
         parser_overview=parser_overview,
     )
+
+    progress.progress(92, text="Detecting forward guidance")
+    try:
+        guidance = detect_guidance(current, input_payload["company"], input_payload["current_quarter"])
+    except Exception as exc:
+        LOGGER.warning("Guidance detection failed: %s", exc)
+        guidance = []
+    st.session_state["guidance"] = guidance
+    st.session_state["analysis_symbol"] = input_payload.get("symbol", "")
+    st.session_state["analysis_company"] = input_payload["company"]
+
     progress.progress(100, text="Complete")
     return brief
 
@@ -684,11 +883,25 @@ def _render_results(brief):
             unsafe_allow_html=True,
         )
 
-    sentiment_tab, hedging_tab, topics_tab, risk_tab, diagnostics_tab = st.tabs(
-        ["Sentiment", "Hedging", "Topics", "Risk vocab", "Diagnostics"]
+    sentiment_tab, hedging_tab, topics_tab, risk_tab, guidance_tab, credibility_tab, diagnostics_tab = st.tabs(
+        ["Sentiment", "Hedging", "Topics", "Risk vocab", "Guidance", "Credibility", "Diagnostics"]
     )
 
     with sentiment_tab:
+        import plotly.graph_objects as go
+
+        bar_colors = ["#4a90d9", "#c8553d" if brief.sentiment.flagged else "#4a90d9"]
+        fig_s = go.Figure(data=[go.Bar(
+            x=["Prepared Remarks", "Q&A Session"],
+            y=[brief.sentiment.prepared_score, brief.sentiment.qa_score],
+            marker_color=bar_colors,
+            text=[f"{brief.sentiment.prepared_score:+.3f}", f"{brief.sentiment.qa_score:+.3f}"],
+            textposition="outside",
+        )])
+        fig_s.update_layout(yaxis_range=[-1.2, 1.2], yaxis_title="Sentiment Score", height=260, margin=dict(t=10, b=10))
+        fig_s.add_hline(y=0, line_dash="dash", line_color="#adb5bd")
+        st.plotly_chart(fig_s, use_container_width=True)
+
         col1, col2 = st.columns(2)
         with col1:
             _metric_bar("Prepared remarks", brief.sentiment.prepared_score, -1, 1)
@@ -700,6 +913,18 @@ def _render_results(brief):
             st.caption(note)
 
     with hedging_tab:
+        import plotly.graph_objects as go
+
+        fig_h = go.Figure(data=[go.Bar(
+            x=["Prior quarter", "Current quarter"],
+            y=[brief.hedging.prior_density, brief.hedging.current_density],
+            marker_color=["#6c757d", "#c8553d" if brief.hedging.flagged else "#4a90d9"],
+            text=[f"{brief.hedging.prior_density:.1f}", f"{brief.hedging.current_density:.1f}"],
+            textposition="outside",
+        )])
+        fig_h.update_layout(yaxis_title="Hedges per 1000 words", height=260, margin=dict(t=10, b=10))
+        st.plotly_chart(fig_h, use_container_width=True)
+
         col1, col2 = st.columns(2)
         with col1:
             st.metric("Prior density", f"{brief.hedging.prior_density:.1f} / 1000w")
@@ -749,6 +974,89 @@ def _render_results(brief):
         st.caption("Rows with large positive deltas or NEW entries are the biggest vocabulary movers.")
         for note in brief.analysis_notes.get("risk_vocab", []):
             st.caption(note)
+
+    DIRECTION_COLORS: dict[str, tuple[str, str]] = {
+        "raise":    ("#1b4332", "#d8f3dc"),
+        "cut":      ("#9b2226", "#ffe3e3"),
+        "maintain": ("#0B2545", "#dbe4ff"),
+        "withdraw": ("#7f4f24", "#ffe8cc"),
+        "new":      ("#3b0764", "#f3d9fa"),
+        "reaffirm": ("#155f75", "#c5f6fa"),
+    }
+
+    with guidance_tab:
+        guidance = st.session_state.get("guidance", [])
+        if not guidance:
+            st.info(
+                "No forward guidance was detected in the prepared remarks, "
+                "or guidance detection has not run yet."
+            )
+        else:
+            st.caption(f"{len(guidance)} guidance item{'s' if len(guidance) != 1 else ''} detected from prepared remarks.")
+            for item in guidance:
+                fg, bg = DIRECTION_COLORS.get(item.direction, ("#495057", "#f8f9fa"))
+                badge = (
+                    f"<span style='background:{bg};color:{fg};padding:2px 10px;"
+                    f"border-radius:999px;font-size:0.78rem;font-weight:600;'>"
+                    f"{item.direction.upper()}</span>"
+                )
+                metric_html = f"<strong>{item.metric}</strong>" if item.metric else ""
+                value_html = f" &middot; <code>{item.value}</code>" if item.value else ""
+                period_html = f" &middot; {item.time_period}" if item.time_period else ""
+                quote_html = (
+                    f"<div style='color:#495057;font-size:0.88rem;margin-top:0.4rem;"
+                    f"font-style:italic;'>&ldquo;{item.statement}&rdquo;</div>"
+                    if item.statement else ""
+                )
+                st.markdown(
+                    f"<div style='border:1px solid #e9ecef;border-left:4px solid {fg};"
+                    f"border-radius:8px;padding:0.7rem 1rem;margin-bottom:0.5rem;'>"
+                    f"{badge} {metric_html}{value_html}{period_html}"
+                    f"{quote_html}</div>",
+                    unsafe_allow_html=True,
+                )
+
+    with credibility_tab:
+        import plotly.graph_objects as go
+
+        credibility = score_credibility(brief.evasions)
+        if not credibility:
+            st.info("No executive credibility data available (requires Q&A evasion scores with confident pairs).")
+        else:
+            st.caption("Credibility score is 0–100 based on average Q&A responsiveness. Lower = more evasive.")
+            speakers = [c.speaker for c in credibility]
+            scores = [c.credibility_score for c in credibility]
+            bar_colors_c = [
+                "#c8553d" if s < 50 else "#e0a458" if s < 70 else "#2ecc71"
+                for s in scores
+            ]
+            fig_c = go.Figure(go.Bar(
+                x=scores,
+                y=speakers,
+                orientation="h",
+                marker_color=bar_colors_c,
+                text=[f"{s:.0f}" for s in scores],
+                textposition="outside",
+            ))
+            fig_c.update_layout(
+                xaxis=dict(range=[0, 105], title="Credibility Score (0–100)"),
+                height=max(220, len(credibility) * 50),
+                margin=dict(l=10, r=40, t=20, b=40),
+            )
+            st.plotly_chart(fig_c, use_container_width=True)
+            st.dataframe(
+                [
+                    {
+                        "Speaker": c.speaker,
+                        "Q&A pairs": c.n_pairs,
+                        "Avg responsiveness": f"{c.avg_responsiveness:.1f}/10",
+                        "Flagged": c.flagged_count,
+                        "Credibility": f"{c.credibility_score:.0f}/100",
+                    }
+                    for c in credibility
+                ],
+                use_container_width=True,
+            )
 
     flagged_only_default = any(item.flagged for item in brief.evasions)
     with st.expander("Q&A Evasion Inspector", expanded=flagged_only_default):
@@ -818,6 +1126,14 @@ def _render_results(brief):
                 for note in notes:
                     st.write(f"- {note}")
 
+    symbol = st.session_state.get("analysis_symbol", "")
+    company_for_trend = st.session_state.get("analysis_company", brief.company)
+    quarter_options = st.session_state.get("quarter_options", [])
+
+    if symbol and quarter_options:
+        with st.expander("Trend Analysis — last 4–6 quarters"):
+            _render_trend_analysis(company_for_trend, symbol, quarter_options)
+
     col1, col2 = st.columns(2)
     with col1:
         st.download_button(
@@ -829,11 +1145,16 @@ def _render_results(brief):
     with col2:
         if st.button("Re-run"):
             st.session_state.pop("brief", None)
+            st.session_state.pop("guidance", None)
+            st.session_state.pop("trend_quarter_codes", None)
             st.rerun()
 
 
 def main():
     st.set_page_config(page_title="EarningsLens", layout="wide")
+    _init_session_state()
+    _init_llm_session_state()
+    _apply_session_config()
 
     if "show_disclaimer" not in st.session_state:
         st.session_state.show_disclaimer = True
@@ -852,6 +1173,10 @@ def main():
                 st.session_state.show_disclaimer = False
                 st.rerun()
 
+    _render_sidebar_llm_settings()
+    st.sidebar.divider()
+    _render_sidebar_data_settings()
+    st.sidebar.divider()
     st.sidebar.header("Inputs")
     _render_sidebar_options()
     mode = st.sidebar.radio("Mode", ["Search company", "Use sample"])

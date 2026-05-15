@@ -97,6 +97,9 @@ def _prepare_inputs(prompt_text: str, tokenizer: Any, device: str) -> dict[str, 
 
 
 def generate_text(prompt: str, max_new_tokens: int = 300) -> str:
+    from earningslens import llm_router
+    if not llm_router.is_local():
+        return llm_router.call_cloud(prompt, max_new_tokens)
     with _GENERATION_LOCK:
         tokenizer = _get_tokenizer()
         model = _get_model()
@@ -129,6 +132,9 @@ def generate_text(prompt: str, max_new_tokens: int = 300) -> str:
 def generate_text_batch(prompts: list[str], max_new_tokens: int = 64) -> list[str]:
     if not prompts:
         return []
+    from earningslens import llm_router
+    if not llm_router.is_local():
+        return llm_router.call_cloud_batch(prompts, max_new_tokens)
     if len(prompts) == 1:
         return [generate_text(prompts[0], max_new_tokens=max_new_tokens)]
 

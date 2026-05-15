@@ -50,6 +50,32 @@ QUESTION ({q_speaker}): {question}
 ANSWER ({a_speaker}): {answer}
 """
 
+GUIDANCE_EXTRACTION_PROMPT = """You are an equity analyst extracting forward guidance from an earnings call prepared remarks section.
+
+Find every forward-looking statement — revenue guidance, margin targets, unit forecasts, capex plans, timing milestones, strategic commitments.
+
+COMPANY: {company}
+QUARTER: {quarter}
+
+PREPARED REMARKS:
+\"\"\"{prepared_text}\"\"\"
+
+Return ONLY this JSON — no markdown, no preamble:
+{{
+  "guidance": [
+    {{
+      "metric": "short label, e.g. Revenue, Operating margin, Headcount, Capex",
+      "direction": "one of: raise cut maintain withdraw new reaffirm",
+      "value": "specific number or range, or empty string if qualitative",
+      "time_period": "e.g. Q2 2026, FY2026, next 12 months, or empty string",
+      "statement": "verbatim or near-verbatim quote from the text, max 30 words"
+    }}
+  ]
+}}
+
+If no forward guidance is present, return {{"guidance": []}}.
+"""
+
 SYNTHESIS_PROMPT = """You are a senior equity analyst writing the top of a 1-page brief on {company}'s {quarter} earnings call vs {prior_quarter}.
 
 Here is the data your team's analysts produced:

@@ -24,6 +24,13 @@ def _count_hedges(text: str) -> Counter[str]:
     return counts
 
 
+def compute_density(transcript: Transcript) -> float:
+    text = _analysis_text(transcript)
+    counts = _count_hedges(text)
+    word_count = max(len(WORD_RE.findall(text)), 1)
+    return sum(counts.values()) / word_count * 1000
+
+
 def analyze_hedging(current: Transcript, prior: Transcript) -> HedgingAnalysis:
     current_text = _analysis_text(current)
     prior_text = _analysis_text(prior)

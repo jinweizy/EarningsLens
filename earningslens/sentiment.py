@@ -65,7 +65,15 @@ def analyze_sentiment(transcript: Transcript) -> SentimentAnalysis:
 
     qa_text = _analysis_section_text(transcript, "qa")
     if not qa_text.strip():
-        raise ValueError(f"Transcript {transcript.company} {transcript.quarter} has no parsed Q&A text.")
+        LOGGER.warning("No Q&A section found in %s %s — sentiment scored on prepared remarks only.", transcript.company, transcript.quarter)
+        return SentimentAnalysis(
+            prepared_score=prepared_score,
+            qa_score=prepared_score,
+            gap=0.0,
+            flagged=False,
+            source="finbert",
+            notes=["Q&A section was not detected in this transcript; sentiment gap could not be measured."],
+        )
 
     qa_score = _score(qa_text)
     gap = qa_score - prepared_score

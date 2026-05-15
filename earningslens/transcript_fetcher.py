@@ -66,10 +66,10 @@ def _wait_for_rate_limit_window() -> None:
 
 def _format_alpha_vantage_limit_message(note: str) -> str:
     lowered = note.lower()
-    if "25 requests per day" in lowered:
+    if "25 requests per day" in lowered or "thank you for using" in lowered or "sparingly" in lowered:
         return (
-            "Alpha Vantage free-tier quota was hit. Their free key allows 25 requests per day. "
-            "Wait for the quota window to reset or use a premium key."
+            "Alpha Vantage daily quota reached (25 requests/day on the free tier). "
+            "Wait until midnight UTC for the quota to reset, or upgrade to a premium key at alphavantage.co/premium."
         )
     return (
         "Alpha Vantage rate limit was hit. EarningsLens spaces requests automatically, "
@@ -94,7 +94,7 @@ def _get(params: dict) -> dict:
         except ValueError as exc:
             raise TranscriptFetchError("Transcript service returned an invalid JSON response.") from exc
         if "Information" in payload:
-            raise TranscriptFetchError(payload["Information"])
+            raise TranscriptFetchError(_format_alpha_vantage_limit_message(payload["Information"]))
         if "Note" in payload:
             if attempt >= _MAX_RATE_LIMIT_RETRIES:
                 raise TranscriptFetchError(_format_alpha_vantage_limit_message(payload["Note"]))
@@ -204,6 +204,10 @@ def fetch_transcript_pair(
     current = _fetch_transcript(symbol, current_quarter_code, company_name)
     prior = _fetch_transcript(symbol, prior_quarter_code, company_name)
     return current, prior
+
+
+def fetch_single_transcript(symbol: str, company_name: str, quarter_code: str) -> RetrievedTranscript:
+    return _fetch_transcript(symbol, quarter_code, company_name)
 
 
 def fetch_latest_two_transcripts(symbol: str, company_name: str) -> tuple[RetrievedTranscript, RetrievedTranscript]:
