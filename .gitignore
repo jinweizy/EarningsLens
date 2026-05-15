@@ -1,5 +1,6 @@
 .env
 .venv/
+venv/
 __pycache__/
 .pytest_cache/
 .mypy_cache/
@@ -11,3 +12,9 @@ build/
 dist/
 *.egg-info/
 data/samples/*.pdf
+
+# Downloaded model weights (populated by setup script)
+.models/
+
+# Claude Code local memory and session files
+.claude/
